@@ -1,0 +1,443 @@
+diff --git a/arch/arm64/boot/dts/qcom/Makefile b/arch/arm64/boot/dts/qcom/Makefile
+index f15bb9be2..7618a079a 100644
+--- a/arch/arm64/boot/dts/qcom/Makefile
++++ b/arch/arm64/boot/dts/qcom/Makefile
+@@ -223,6 +223,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-mtp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-sony-xperia-kumano-bahamut.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8150-sony-xperia-kumano-griffin.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-hdk.dtb
++dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-zte-p865a02.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-mtp.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-oneplus-instantnoodlep.dtb
+ dtb-$(CONFIG_ARCH_QCOM)	+= sm8250-oneplus-kebab.dtb
+@@ -223,6 +223,7 @@ (context)
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -93,12 +93,14 @@ static void dpu_encoder_phys_cmd_pp_tx_done_irq(void *arg)
+ 		return;
+ 
+ 	DPU_ATRACE_BEGIN("pp_done_irq");
++	{ static int dbg_pd; if (dbg_pd < 8) { dbg_pd++; pr_info("dpu_dbg: cmd pp_done #%d\n", dbg_pd); } }
+ 	/* notify all synchronous clients first, then asynchronous clients */
+ 	dpu_encoder_frame_done_callback(phys_enc->parent, phys_enc, event);
+ 
+ 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+ 	new_cnt = atomic_add_unless(&phys_enc->pending_kickoff_cnt, -1, 0);
+ 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
++	{ static int dbg_pc; if (dbg_pc < 12) { dbg_pc++; pr_info("dpu_dbg: pp_irq koff=%d ctl=%d\n", atomic_read(&phys_enc->pending_kickoff_cnt), atomic_read(&phys_enc->pending_ctlstart_cnt)); } }
+ 
+ 	trace_dpu_enc_phys_cmd_pp_tx_done(DRMID(phys_enc->parent),
+ 					  phys_enc->hw_pp->idx - PINGPONG_0,
+@@ -115,6 +117,7 @@ static void dpu_encoder_phys_cmd_te_rd_ptr_irq(void *arg)
+ 	struct dpu_encoder_phys_cmd *cmd_enc;
+ 
+ 	DPU_ATRACE_BEGIN("cmd rd_ptr #%d\n");
++	{ static int dbg_rp; if (dbg_rp < 8) { dbg_rp++; pr_info("dpu_dbg: cmd rd_ptr #%d\n", dbg_rp); } }
+ 	cmd_enc = to_dpu_encoder_phys_cmd(phys_enc);
+ 
+ 	dpu_encoder_vblank_callback(phys_enc->parent, phys_enc);
+@@ -129,8 +132,10 @@ static void dpu_encoder_phys_cmd_ctl_start_irq(void *arg)
+ 	struct dpu_encoder_phys *phys_enc = arg;
+ 
+ 	DPU_ATRACE_BEGIN("ctl_start_irq");
++	{ static int dbg_cs; if (dbg_cs < 8) { dbg_cs++; pr_info("dpu_dbg: cmd ctl_start #%d\n", dbg_cs); } }
+ 
+ 	atomic_add_unless(&phys_enc->pending_ctlstart_cnt, -1, 0);
++	{ static int dbg_cs2; if (dbg_cs2 < 12) { dbg_cs2++; pr_info("dpu_dbg: ctl_irq ctl=%d koff=%d\n", atomic_read(&phys_enc->pending_ctlstart_cnt), atomic_read(&phys_enc->pending_kickoff_cnt)); } }
+ 
+ 	/* Signal any waiting ctl start interrupt */
+ 	wake_up_all(&phys_enc->pending_kickoff_wq);
+@@ -219,6 +224,14 @@ static int _dpu_encoder_phys_cmd_wait_for_idle(
+ 	return ret;
+ }
+ 
++static void dpu_encoder_phys_cmd_set_rdptr_irq(struct dpu_encoder_phys *phys_enc)
++{
++	if (phys_enc->has_intf_te)
++		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_intf->cap->intr_tear_rd_ptr;
++	else if (phys_enc->hw_pp)
++		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_pp->caps->intr_rdptr;
++}
++
+ static int dpu_encoder_phys_cmd_control_vblank_irq(
+ 		struct dpu_encoder_phys *phys_enc,
+ 		bool enable)
+@@ -238,6 +251,16 @@ static int dpu_encoder_phys_cmd_control_vblank_irq(
+ 	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
+ 		goto end;
+ 
++	/*
++	 * crtc_enable() calls drm_crtc_vblank_on() before the encoder kickoff
++	 * re-runs irq_enable().  irq_disable() used to clear the irq table, so
++	 * vblank_on could try to register IRQ 0 (-EINVAL) and DRM would mark
++	 * vblank as enabled without a working callback.  Re-derive the RDPTR
++	 * IRQ here so it is valid even before irq_enable() runs again.
++	 */
++	if (!phys_enc->irq[INTR_IDX_RDPTR])
++		dpu_encoder_phys_cmd_set_rdptr_irq(phys_enc);
++
+ 	/* protect against negative */
+ 	if (!enable && refcount == 0) {
+ 		ret = -EINVAL;
+@@ -284,11 +307,11 @@ static void dpu_encoder_phys_cmd_irq_enable(struct dpu_encoder_phys *phys_enc)
+ 
+ 	phys_enc->irq[INTR_IDX_CTL_START] = phys_enc->hw_ctl->caps->intr_start;
+ 	phys_enc->irq[INTR_IDX_PINGPONG] = phys_enc->hw_pp->caps->intr_done;
+-
+-	if (phys_enc->has_intf_te)
+-		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_intf->cap->intr_tear_rd_ptr;
+-	else
+-		phys_enc->irq[INTR_IDX_RDPTR] = phys_enc->hw_pp->caps->intr_rdptr;
++	dpu_encoder_phys_cmd_set_rdptr_irq(phys_enc);
++	{ static int dbg_ie; if (dbg_ie < 6) { dbg_ie++; pr_info("dpu_dbg: irq_enable #%d has_te=%d intf=%d tear_irq=%u rdptr=%u ref=%d\n",
++		dbg_ie, phys_enc->has_intf_te, phys_enc->hw_intf ? phys_enc->hw_intf->idx - INTF_0 : -1,
++		phys_enc->hw_intf ? phys_enc->hw_intf->cap->intr_tear_rd_ptr : 0,
++		phys_enc->irq[INTR_IDX_RDPTR], phys_enc->vblank_refcount); } }
+ 
+ 	dpu_core_irq_register_callback(phys_enc->dpu_kms,
+ 				       phys_enc->irq[INTR_IDX_PINGPONG],
+@@ -323,7 +346,10 @@ static void dpu_encoder_phys_cmd_irq_disable(struct dpu_encoder_phys *phys_enc)
+ 
+ 	phys_enc->irq[INTR_IDX_CTL_START] = 0;
+ 	phys_enc->irq[INTR_IDX_PINGPONG] = 0;
+-	phys_enc->irq[INTR_IDX_RDPTR] = 0;
++	/*
++	 * Keep INTR_IDX_RDPTR populated: drm_crtc_vblank_on() may toggle the
++	 * vblank IRQ before the next irq_enable() refreshes this table.
++	 */
+ }
+ 
+ static void dpu_encoder_phys_cmd_tearcheck_config(
+@@ -674,6 +700,7 @@ static int dpu_encoder_phys_cmd_wait_for_commit_done(
+ 	if (!dpu_encoder_phys_cmd_is_master(phys_enc))
+ 		return 0;
+ 
++	{ static int dbg_w; if (dbg_w < 16) { dbg_w++; pr_info("dpu_dbg: wfcd started=%d ctl=%d koff=%d state=%d\n", phys_enc->hw_ctl->ops.is_started(phys_enc->hw_ctl), atomic_read(&phys_enc->pending_ctlstart_cnt), atomic_read(&phys_enc->pending_kickoff_cnt), phys_enc->enable_state); } }
+ 	if (phys_enc->hw_ctl->ops.is_started(phys_enc->hw_ctl))
+ 		return dpu_encoder_phys_cmd_wait_for_tx_complete(phys_enc);
+ 
+@@ -756,6 +783,14 @@ struct dpu_encoder_phys *dpu_encoder_phys_cmd_init(struct drm_device *dev,
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
++	/* RDPTR irq may be toggled from crtc_enable before encoder irq_enable */
++	dpu_encoder_phys_cmd_set_rdptr_irq(phys_enc);
++	pr_info("dpu_dbg: cmd init has_te=%d intf=%d tear_irq=%u rdptr=%u\n",
++		phys_enc->has_intf_te,
++		phys_enc->hw_intf ? phys_enc->hw_intf->idx - INTF_0 : -1,
++		phys_enc->hw_intf ? phys_enc->hw_intf->cap->intr_tear_rd_ptr : 0,
++		phys_enc->irq[INTR_IDX_RDPTR]);
++
+ 	atomic_set(&cmd_enc->pending_vblank_cnt, 0);
+ 	init_waitqueue_head(&cmd_enc->pending_vblank_wq);
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -422,8 +422,25 @@ static int dpu_hw_ctl_wait_reset_status(struct dpu_hw_ctl *ctx)
+ 	u32 status;
+ 
+ 	status = DPU_REG_READ(c, CTL_SW_RESET);
+-	status &= 0x01;
+-	if (!status)
++	if (!(status & 0x01))
++		return 0;
++
++	pr_info("dpu_dbg: ctl%d wait_reset raw=%08x top=%08x flush=%08x start=%08x layer0=%08x\n",
++		ctx->idx, status, DPU_REG_READ(c, CTL_TOP),
++		DPU_REG_READ(c, CTL_FLUSH), DPU_REG_READ(c, CTL_START),
++		DPU_REG_READ(c, CTL_LAYER(0)));
++
++	/* Try to clear by writing 0, then re-issue a reset and poll. */
++	DPU_REG_WRITE(c, CTL_SW_RESET, 0x0);
++	udelay(100);
++	pr_info("dpu_dbg: ctl%d after_wr0=%08x\n", ctx->idx,
++		DPU_REG_READ(c, CTL_SW_RESET));
++
++	DPU_REG_WRITE(c, CTL_SW_RESET, 0x1);
++	udelay(300);
++	status = DPU_REG_READ(c, CTL_SW_RESET);
++	pr_info("dpu_dbg: ctl%d after_wr1=%08x\n", ctx->idx, status);
++	if (!(status & 0x01))
+ 		return 0;
+ 
+ 	pr_debug("hw ctl reset is set for ctl:%d\n", ctx->idx);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1063,6 +1063,29 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 
+ 	pr_info("dpu hardware revision:0x%x\n", core_rev);
+ 
++	if (core_rev == 0x60000000) {
++		int j;
++
++		for (j = 0; j < dpu_kms->num_clocks; j++)
++			pr_info("dpu_dbg: clk %s rate=%lu\n",
++				dpu_kms->clocks[j].id,
++				clk_get_rate(dpu_kms->clocks[j].clk));
++		for (j = 0; j < 6; j++) {
++			void __iomem *base = dpu_kms->mmio + 0x1000 + j * 0x200;
++
++			pr_info("dpu_dbg: ctl%d sw_reset=%08x layer0=%08x top=%08x flush=%08x start=%08x\n",
++				j, readl_relaxed(base + 0x30),
++				readl_relaxed(base + 0x00),
++				readl_relaxed(base + 0x14),
++				readl_relaxed(base + 0x18),
++				readl_relaxed(base + 0x1c));
++		}
++		pr_info("dpu_dbg: top0 intr_status=%08x hw_events=%08x disp_top=%08x\n",
++			readl_relaxed(dpu_kms->mmio + 0x0c0),
++			readl_relaxed(dpu_kms->mmio + 0x0d0),
++			readl_relaxed(dpu_kms->mmio + 0x000));
++	}
++
+ 	dpu_kms->catalog = of_device_get_match_data(dev->dev);
+ 	if (!dpu_kms->catalog) {
+ 		DPU_ERROR("device config not known!\n");
+@@ -1070,6 +1093,46 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 		goto err_pm_put;
+ 	}
+ 
++	/*
++	 * Stop and reset whatever display pipeline the bootloader left
++	 * running (its SSPPs keep fetching from stale IOMMU addresses and a
++	 * CTL left mid-reset blocks our own CTL use).
++	 */
++	if (core_rev == 0x60000000) {
++		int j, k;
++		u32 v;
++
++		for (j = 0; j < dpu_kms->catalog->intf_count; j++) {
++			void __iomem *base = dpu_kms->mmio + dpu_kms->catalog->intf[j].base;
++
++			pr_info("dpu_dbg: cleanup intf%d en=%08x cfg=%08x trig=%08x ar=%08x\n", j,
++				readl_relaxed(base + 0x000), readl_relaxed(base + 0x004),
++				readl_relaxed(base + 0x084), readl_relaxed(base + 0x2b4));
++			writel_relaxed(0, base + 0x000);
++			writel_relaxed(0, base + 0x084);
++			writel_relaxed(0, base + 0x284);
++			writel_relaxed(0, base + 0x2b4);
++		}
++		for (j = 0; j < dpu_kms->catalog->ctl_count; j++) {
++			void __iomem *base = dpu_kms->mmio + dpu_kms->catalog->ctl[j].base;
++
++			writel_relaxed(1, base + 0x030);
++			v = 1;
++			for (k = 0; k < 1000; k++) {
++				v = readl_relaxed(base + 0x030);
++				if (!(v & 0x1))
++					break;
++				udelay(10);
++			}
++			pr_info("dpu_dbg: cleanup ctl%d reset=%08x layer0=%08x top=%08x start=%08x\n",
++				j, v, readl_relaxed(base + 0x000),
++				readl_relaxed(base + 0x014), readl_relaxed(base + 0x01c));
++		}
++		pr_info("dpu_dbg: cleanup done top0 intr=%08x hw_events=%08x\n",
++			readl_relaxed(dpu_kms->mmio + 0x0c0),
++			readl_relaxed(dpu_kms->mmio + 0x0d0));
++	}
++
+ 	/*
+ 	 * Now we need to read the HW catalog and initialize resources such as
+ 	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -2373,6 +2373,33 @@ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
+ 			SFPB_GPREG_MASTER_PORT_EN(en));
+ }
+ 
++static void dsi_clear_stale_errors(struct msm_dsi_host *msm_host)
++{
++	u32 fifo, ack, to, phy, clk, st0;
++
++	/* error status bits are write-1-to-clear; the bootloader may have
++	 * left some behind, which would trigger dsi_sw_reset mid-command */
++	fifo = dsi_read(msm_host, REG_DSI_FIFO_STATUS);
++	dsi_write(msm_host, REG_DSI_FIFO_STATUS, fifo);
++	ack = dsi_read(msm_host, REG_DSI_ACK_ERR_STATUS);
++	if (ack) {
++		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, ack);
++		dsi_write(msm_host, REG_DSI_ACK_ERR_STATUS, 0);
++	}
++	to = dsi_read(msm_host, REG_DSI_TIMEOUT_STATUS);
++	dsi_write(msm_host, REG_DSI_TIMEOUT_STATUS, to);
++	phy = dsi_read(msm_host, REG_DSI_DLN0_PHY_ERR);
++	dsi_write(msm_host, REG_DSI_DLN0_PHY_ERR, phy);
++	clk = dsi_read(msm_host, REG_DSI_CLK_STATUS);
++	if (clk & DSI_CLK_STATUS_PLL_UNLOCKED)
++		dsi_write(msm_host, REG_DSI_CLK_STATUS, clk);
++	st0 = dsi_read(msm_host, REG_DSI_STATUS0);
++	if (st0 & DSI_STATUS0_INTERLEAVE_OP_CONTENTION)
++		dsi_write(msm_host, REG_DSI_STATUS0, st0);
++	pr_info("dsi_dbg: stale err fifo=%08x ack=%08x to=%08x phy=%08x clk=%08x st0=%08x\n",
++		fifo, ack, to, phy, clk, st0);
++}
++
+ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
+ 			bool is_bonded_dsi, struct msm_dsi_phy *phy)
+@@ -2420,6 +2447,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
+ 
+ 	dsi_timing_setup(msm_host, is_bonded_dsi);
+ 	dsi_sw_reset(msm_host);
++	dsi_clear_stale_errors(msm_host);
+ 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
+ 
+ 	if (msm_host->disp_en_gpio)
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -949,4 +949,13 @@ config DRM_PANEL_XINPENG_XPP055C272
+ 	  Say Y here if you want to enable support for the Xinpeng
+ 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
+ 	  system interfaces.
++config DRM_PANEL_VISIONOX_RM692A4
++	tristate "Visionox RM692A4 DSI Panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here if you want to enable support for Visionox RM692A4
++	  1080x2340 AMOLED panels (ZTE Axon 10s Pro).
++
+ endmenu
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -92,6 +92,7 @@ obj-$(CONFIG_DRM_PANEL_TPO_TD043MTEA1) += panel-tpo-td043mtea1.o
+ obj-$(CONFIG_DRM_PANEL_TPO_TPG110) += panel-tpo-tpg110.o
+ obj-$(CONFIG_DRM_PANEL_TRULY_NT35597_WQXGA) += panel-truly-nt35597.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_RM69299) += panel-visionox-rm69299.o
++obj-$(CONFIG_DRM_PANEL_VISIONOX_RM692A4) += panel-visionox-rm692a4.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1258,6 +1258,13 @@ config TOUCHSCREEN_ST1232
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called st1232_ts.
+ 
++config TOUCHSCREEN_SYNAPTICS_TCM
++	tristate "Synaptics TouchComm 1.0 I2C touchscreen"
++	depends on I2C
++	help
++	  Say Y here if you want support for Synaptics TouchComm 1.0 (TCM1)
++	  I2C touchscreen controllers such as the s3908.
++
+ config TOUCHSCREEN_STMFTS
+ 	tristate "STMicroelectronics STMFTS touchscreen"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -85,6 +85,7 @@ obj-$(CONFIG_TOUCHSCREEN_SILEAD)	+= silead.o
+ obj-$(CONFIG_TOUCHSCREEN_SIS_I2C)	+= sis_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_ST1232)	+= st1232.o
+ obj-$(CONFIG_TOUCHSCREEN_STMFTS)	+= stmfts.o
++obj-$(CONFIG_TOUCHSCREEN_SYNAPTICS_TCM)	+= synaptics_tcm_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_STMPE)		+= stmpe-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_SUN4I)		+= sun4i-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_SUR40)		+= sur40.o
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -12,6 +12,7 @@
+ #include <linux/irq.h>
+ #include <linux/leds.h>
+ #include <linux/module.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+ 
+@@ -83,6 +84,7 @@ struct stmfts_data {
+ 	struct touchscreen_properties prop;
+ 
+ 	struct regulator_bulk_data regulators[2];
++	struct gpio_desc *reset_gpio;
+ 
+ 	/*
+ 	 * Presence of ledvdd will be used also to check
+@@ -526,8 +528,19 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 
+ 	err = regulator_bulk_enable(ARRAY_SIZE(sdata->regulators),
+ 				    sdata->regulators);
+-	if (err)
++	if (err) {
++		dev_err(&sdata->client->dev, "DBG: reg bulk enable failed: %d\n", err);
+ 		return err;
++	}
++	dev_err(&sdata->client->dev, "DBG: regulators enabled\n");
++
++	if (sdata->reset_gpio) {
++		gpiod_set_value_cansleep(sdata->reset_gpio, 1);
++		msleep(10);
++		gpiod_set_value_cansleep(sdata->reset_gpio, 0);
++		msleep(30);
++		dev_err(&sdata->client->dev, "DBG: reset toggled (low 10ms, high 30ms)\n");
++	}
+ 
+ 	/*
+ 	 * The datasheet does not specify the power on time, but considering
+@@ -537,10 +550,15 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 
+ 	err = i2c_smbus_read_i2c_block_data(sdata->client, STMFTS_READ_INFO,
+ 					    sizeof(reg), reg);
+-	if (err < 0)
++	if (err < 0) {
++		dev_err(&sdata->client->dev, "DBG: read info failed: %d\n", err);
+ 		return err;
+-	if (err != sizeof(reg))
++	}
++	if (err != sizeof(reg)) {
++		dev_err(&sdata->client->dev, "DBG: read info short: %d\n", err);
+ 		return -EIO;
++	}
++	dev_err(&sdata->client->dev, "DBG: chip id %04x\n", be16_to_cpup((__be16 *)&reg[6]));
+ 
+ 	sdata->chip_id = be16_to_cpup((__be16 *)&reg[6]);
+ 	sdata->chip_ver = reg[0];
+@@ -635,6 +653,13 @@ static int stmfts_probe(struct i2c_client *client)
+ 	if (!sdata)
+ 		return -ENOMEM;
+ 
++	sdata->reset_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(sdata->reset_gpio)) {
++		dev_err(&client->dev, "DBG: get reset gpio failed: %ld\n", PTR_ERR(sdata->reset_gpio));
++		return PTR_ERR(sdata->reset_gpio);
++	}
++	dev_err(&client->dev, "DBG: reset gpio %s\n", sdata->reset_gpio ? "present" : "absent");
++
+ 	i2c_set_clientdata(client, sdata);
+ 
+ 	sdata->client = client;
+@@ -693,14 +718,20 @@ static int stmfts_probe(struct i2c_client *client)
+ 					NULL, stmfts_irq_handler,
+ 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 					"stmfts_irq", sdata);
+-	if (err)
++	if (err) {
++		dev_err(&client->dev, "DBG: request_irq(%d) failed: %d\n", client->irq, err);
+ 		return err;
++	}
++	dev_err(&client->dev, "DBG: request_irq(%d) ok\n", client->irq);
+ 
+ 	dev_dbg(&client->dev, "request_irq(%d) ok\n", client->irq);
+ 
+ 	dev_dbg(&client->dev, "initializing ST-Microelectronics FTS...\n");
+ 
+ 	err = stmfts_power_on(sdata);
+-	if (err)
++	if (err) {
++		dev_err(&client->dev, "DBG: power_on failed: %d\n", err);
+ 		return err;
++	}
++	dev_err(&client->dev, "DBG: power_on ok\n");
+ 
+ 	err = devm_add_action_or_reset(&client->dev, stmfts_power_off, sdata);
+ 	if (err)
